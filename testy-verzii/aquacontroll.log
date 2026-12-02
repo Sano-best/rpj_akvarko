@@ -1,0 +1,28 @@
+2026-12-02 11:15:26
+Traceback (most recent call last):
+  File "c:\Users\roman\Desktop\skola\programko\2_ročník_janega\testy-verzii\aquacontroll (7).py", line 1043, in <lambda>
+    btn.clicked.connect(lambda _, i=i: self.go(i))
+                                       ~~~~~~~^^^
+  File "c:\Users\roman\Desktop\skola\programko\2_ročník_janega\testy-verzii\aquacontroll (7).py", line 1136, in go
+    self.load_settings_form()
+    ~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "c:\Users\roman\Desktop\skola\programko\2_ročník_janega\testy-verzii\aquacontroll (7).py", line 1772, in load_settings_form
+    for name, box in self.limit_inputs[key].items():
+                     ~~~~~~~~~~~~~~~~~^^^^^
+KeyError: 'temp'
+
+
+2026-12-02 11:15:41
+Traceback (most recent call last):
+  File "c:\Users\roman\Desktop\skola\programko\2_ročník_janega\testy-verzii\aquacontroll (7).py", line 1043, in <lambda>
+    btn.clicked.connect(lambda _, i=i: self.go(i))
+                                       ~~~~~~~^^^
+  File "c:\Users\roman\Desktop\skola\programko\2_ročník_janega\testy-verzii\aquacontroll (7).py", line 1136, in go
+    self.load_settings_form()
+    ~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "c:\Users\roman\Desktop\skola\programko\2_ročník_janega\testy-verzii\aquacontroll (7).py", line 1772, in load_settings_form
+    for name, box in self.limit_inputs[key].items():
+                     ~~~~~~~~~~~~~~~~~^^^^^
+KeyError: 'temp'
+
+

@@ -1,4 +1,4 @@
-"""AquaControl - evidencia meraní kvality vody v akváriu (PyQt6 + SQLite)."""
+"""AquaControl 2.0 - evidencia meraní kvality vody v akváriu (PyQt6 + SQLite, príjem dát z ESP32)."""
 import json
 import math
 import os
@@ -18,7 +18,9 @@ from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import NamedTuple
 
-from PyQt6.QtCore import QDateTime, QObject, QPointF, QRect, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import (
+    QDateTime, QLibraryInfo, QLocale, QObject, QPointF, QRect, QRectF, Qt, QTimer, QTranslator, pyqtSignal,
+)
 from PyQt6.QtGui import QColor, QFont, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDateTimeEdit, QDialog, QDialogButtonBox, QDoubleSpinBox,
@@ -53,6 +55,7 @@ def resource_path(name):
     return os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))), name)
 
 
+APP_VERSION = "2.0"
 CATALOG_PATH = resource_path("katalog_ryb.json")
 DB_NAME = os.path.join(DATA_DIR, "aquarium.db")
 DATE_FMT = "%Y-%m-%d %H:%M:%S"     # formát dátumu v databáze (Python)
@@ -70,6 +73,7 @@ class Param(NamedTuple):
     top: float      # najvyššia hodnota, ktorú vieš zadať
     hint: str       # rada pri „príliš vysoké“
     warn_hint: str  # rada pri „odporúča sa zásah“
+    fem: bool = False  # názov je ženského rodu (teplota) – kvôli tvaru „príliš vysoká“
 
     @property
     def title(self):
@@ -121,12 +125,16 @@ NAV_ICONS = ["🏠", "✍", "📷", "📋", "📈", "🐟", "⚙"]
 # ak na ne má senzor. Hodnoty sa neukladajú po jednej, ale po úsekoch: kým sa nová hodnota líši od začiatku úseku
 # najviac o toleranciu, len sa predĺži posledný úsek (koniec, počet, priemer, minimum, maximum).
 TEMP = Param("temp", "Teplota", "°C", 22, 27, 28, 30, 45, "Skontroluj ohrievač a teplotu v miestnosti.",
-             "Teplota stúpa – skontroluj ohrievač a svetlo.")
+             "Teplota stúpa – skontroluj ohrievač a svetlo.", fem=True)
 ALL_PARAMS = [TEMP] + PARAMS            # všetko, čo má hranice (teplota + prúžok)
 SENSOR_PARAMS = {p.key: p for p in ALL_PARAMS}
 TOLERANCE_DEFAULTS = {"temp": 0.2, "no2": 0.2, "no3": 5.0, "gh": 1.0, "kh": 1.0, "ph": 0.1, "cl2": 0.2}
 SENSOR_DEFAULTS = {"server_on": "0", "server_port": "8080", "sensor_gap": "15", "sensor_offline": "10"}
 MAX_BODY = 4096  # najväčšia povolená požiadavka (bajty), ESP32 posiela pár desiatok bajtov
+MAX_READINGS = 150  # najviac odložených meraní v jednej správe (ESP32 ich posiela po 100, asi 3 KB)
+MAX_AGO = 7 * 86400  # najstaršie odložené meranie, ktoré appka prijme (sekundy)
+DISCOVERY_PORT = 50505  # UDP port, na ktorom appka odpovedá ESP32 na otázku „AQUACONTROL?“
+DISCOVERY_ASK = b"AQUACONTROL?"
 PAGE_HOME, PAGE_MANUAL, PAGE_SCAN, PAGE_HISTORY, PAGE_CHARTS, PAGE_FISH, PAGE_SETTINGS = range(7)
 
 # ----- Škála farieb testu Tetra Test 6in1 (hodnota, RGB políčka) -----
@@ -224,7 +232,7 @@ def build_style(t):
                         font-weight: 700; }}
     QGroupBox QLabel, QGroupBox QCheckBox {{ background: transparent; }}
     QTableWidget {{ background: {t['card']}; alternate-background-color: {t['field']}; border: 1px solid {t['border']};
-                    border-radius: 10px; gridline-color: {t['border']};
+                    border-radius: 10px; gridline-color: {t['border']}; outline: none;
                     selection-background-color: {t['accent']}; selection-color: {t['on_accent']}; }}
     QHeaderView::section {{ background: {t['panel']}; color: {t['muted']}; border: none;
                             border-bottom: 1px solid {t['border']}; padding: 6px; font-weight: 700; }}
@@ -380,14 +388,16 @@ def check(values, limits, params=PARAMS):
             continue
         lv = level(v, lim)
         shown = f"{v:g} {p.unit}".strip()
+        e = "á" if p.fem else "é"  # „teplota je príliš vysoká“, ale „pH je príliš vysoké“
+        low = "nízka" if p.fem else "nízke"
         if lv == "bad" and v < lim.lo:
-            found.append(Finding(lv, f"{p.name} je príliš nízke: {shown} (pod {lim.lo:g} je to už nízke)", ""))
+            found.append(Finding(lv, f"{p.name} je príliš {low}: {shown} (pod {lim.lo:g} je to už nízke)", ""))
         elif lv == "bad":
-            found.append(Finding(lv, f"{p.name} je príliš vysoké: {shown} (od {lim.hi:g} je to už vysoké)", p.hint))
+            found.append(Finding(lv, f"{p.name} je príliš vysok{e}: {shown} (od {lim.hi:g} je to už vysoké)", p.hint))
         elif lv == "warn":
-            found.append(Finding(lv, f"{p.name} je zvýšené: {shown} (od {lim.warn:g} sa odporúča zásah)", p.warn_hint))
+            found.append(Finding(lv, f"{p.name} je zvýšen{e}: {shown} (od {lim.warn:g} sa odporúča zásah)", p.warn_hint))
         elif lv == "note":
-            found.append(Finding(lv, f"{p.name} je zvýšené, ale ešte v norme: {shown}", ""))
+            found.append(Finding(lv, f"{p.name} je zvýšen{e}, ale ešte v norme: {shown}", ""))
     return sorted(found, key=lambda f: LEVEL_ORDER[f.level])
 
 
@@ -402,6 +412,17 @@ def write_log(text):
             f.write(f"{datetime.now():{DATE_FMT}}\n{text}\n\n")
     except OSError:
         pass
+
+
+class SlovakTranslator(QTranslator):
+    """Slovenský preklad Qt. Texty tlačidiel (Áno, Nie, Zrušiť) má preklad len pod starším menom QDialogButtonBox,
+    preto sa pri QPlatformTheme hľadajú aj tam."""
+
+    def translate(self, context, source, disambiguation=None, n=-1):
+        text = super().translate(context, source, disambiguation, n)
+        if not text and context == "QPlatformTheme":
+            text = super().translate("QDialogButtonBox", source, disambiguation, n)
+        return text
 
 
 def handle_exception(exc_type, exc, tb):
@@ -629,30 +650,55 @@ def parse_date(text):
         return None
 
 
-def store_reading(aquarium_id, key, value, when, tolerance, gap_minutes):
+def store_reading(aquarium_id, key, value, when, tolerance, gap_minutes, conn=None):
     """Uloží jednu hodnotu zo senzora. Ak sa od začiatku posledného úseku líši najviac o toleranciu a senzor medzitým
-    nevypadol (medzera najviac gap_minutes), predĺži sa posledný úsek; inak začne nový. Vráti "extended" / "new"."""
+    nevypadol (medzera najviac gap_minutes), predĺži sa posledný úsek; inak začne nový. Vráti "extended" / "new".
+    conn = otvorené spojenie (pri dávke hodnôt sa uloží všetko naraz, commit urobí volajúci)."""
+    if conn is None:
+        with closing(sqlite3.connect(DB_NAME, timeout=10)) as conn:
+            result = store_reading(aquarium_id, key, value, when, tolerance, gap_minutes, conn)
+            conn.commit()
+        return result
     now = when.strftime(DATE_FMT)
-    with closing(sqlite3.connect(DB_NAME, timeout=10)) as conn:
-        last = conn.execute("SELECT id, ref, end FROM sensor_segments WHERE aquarium_id = ? AND key = ? "
-                            "ORDER BY end DESC, id DESC LIMIT 1", (aquarium_id, key)).fetchone()
-        end = parse_date(last[2]) if last else None
-        if (last and end and abs(value - last[1]) <= tolerance + 1e-9
-                and timedelta(0) <= when - end <= timedelta(minutes=gap_minutes)):
-            conn.execute("UPDATE sensor_segments SET end = ?, count = count + 1, total = total + ?, "
-                         "vmin = min(vmin, ?), vmax = max(vmax, ?) WHERE id = ?", (now, value, value, value, last[0]))
-            result = "extended"
-        else:
-            conn.execute("INSERT INTO sensor_segments (aquarium_id, key, ref, start, end, count, total, vmin, vmax) "
-                         "VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)", (aquarium_id, key, value, now, now, value, value, value))
-            result = "new"
-        conn.commit()
-    return result
+    # úsek, ktorý je v čase tesne pred meraním (pri živých dátach je to posledný úsek, pri odložených starší)
+    last = conn.execute("SELECT id, ref, end FROM sensor_segments WHERE aquarium_id = ? AND key = ? AND end <= ? "
+                        "ORDER BY end DESC, id DESC LIMIT 1", (aquarium_id, key, now)).fetchone()
+    end = parse_date(last[2]) if last else None
+    if (last and end and abs(value - last[1]) <= tolerance + 1e-9
+            and timedelta(0) <= when - end <= timedelta(minutes=gap_minutes)):
+        conn.execute("UPDATE sensor_segments SET end = ?, count = count + 1, total = total + ?, "
+                     "vmin = min(vmin, ?), vmax = max(vmax, ?) WHERE id = ?", (now, value, value, value, last[0]))
+        return "extended"
+    conn.execute("INSERT INTO sensor_segments (aquarium_id, key, ref, start, end, count, total, vmin, vmax) "
+                 "VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)", (aquarium_id, key, value, now, now, value, value, value))
+    return "new"
+
+
+INGEST_LOCK = threading.Lock()  # server vybavuje požiadavky vo vláknach; úseky sa musia skladať jeden po druhom
+
+
+def sensor_values(values, skipped, prefix=""):
+    """{kľúč: hodnota} pre známe parametre v jednom meraní; neplatné hodnoty zapíše do skipped."""
+    out = {}
+    for key, param in SENSOR_PARAMS.items():
+        if key not in values:
+            continue
+        try:
+            value = float(values[key])
+        except (TypeError, ValueError):
+            skipped[prefix + key] = "nie je číslo"
+            continue
+        if not math.isfinite(value) or not 0 <= value <= param.top:  # napr. odpojený senzor DS18B20 hlási -127
+            skipped[prefix + key] = f"mimo rozsahu 0 – {param.top:g}"
+            continue
+        out[key] = value
+    return out
 
 
 def ingest(data, token):
     """Spracuje JSON z ESP32, napr. {"token": "...", "aquarium": 1, "temp": 24.6}. Hodnoty môžu byť aj v "values".
-    Vráti odpoveď pre ESP32 (slovník). PermissionError = zlý kľúč, ValueError = zlé dáta."""
+    Odložené merania (keď appka nebežala) prídu v "readings": [{"temp": 25.1, "ago": 300}, ...], kde ago = pred koľkými
+    sekundami sa namerali. Vráti odpoveď pre ESP32 (slovník). PermissionError = zlý kľúč, ValueError = zlé dáta."""
     if not isinstance(data, dict):
         raise ValueError("Očakávam JSON objekt.")
     if token and str(data.get("token", "")) != token:
@@ -664,32 +710,48 @@ def ingest(data, token):
         raise ValueError("Pole aquarium musí byť číslo akvária.") from None
     if aquarium_id not in ids:
         raise ValueError(f"Akvárium {aquarium_id} neexistuje (sú: {', '.join(map(str, ids))}).")
-    values = data.get("values") if isinstance(data.get("values"), dict) else data
-    tolerances, gap = get_tolerances(), float(sensor_setting("sensor_gap"))
-    when, stored, skipped = datetime.now(), {}, {}
-    for key, param in SENSOR_PARAMS.items():
-        if key not in values:
-            continue
-        try:
-            value = float(values[key])
-        except (TypeError, ValueError):
-            skipped[key] = "nie je číslo"
-            continue
-        if not math.isfinite(value) or not 0 <= value <= param.top:  # napr. odpojený senzor DS18B20 hlási -127
-            skipped[key] = f"mimo rozsahu 0 – {param.top:g}"
-            continue
-        stored[key] = (value, store_reading(aquarium_id, key, value, when, tolerances[key], gap))
-    if not stored and not skipped:
+    now, skipped, batch = datetime.now(), {}, []  # batch = [(čas merania, {kľúč: hodnota})]
+    readings = data.get("readings")
+    if readings is not None:
+        if not isinstance(readings, list) or len(readings) > MAX_READINGS:
+            raise ValueError(f"Pole readings musí byť zoznam s najviac {MAX_READINGS} meraniami.")
+        for i, item in enumerate(readings):
+            if not isinstance(item, dict):
+                skipped[f"readings[{i}]"] = "nie je objekt"
+                continue
+            try:
+                ago = float(item.get("ago", 0))
+            except (TypeError, ValueError):
+                ago = -1
+            if not math.isfinite(ago) or not 0 <= ago <= MAX_AGO:
+                skipped[f"readings[{i}].ago"] = f"musí byť 0 – {MAX_AGO} s"
+                continue
+            values = sensor_values(item, skipped, f"readings[{i}].")
+            if values:
+                batch.append((now - timedelta(seconds=ago), values))
+    values = sensor_values(data["values"] if isinstance(data.get("values"), dict) else data, skipped)
+    if values:
+        batch.append((now, values))
+    if not batch and not skipped:
         raise ValueError("Žiadna známa hodnota. Posielaj napr. temp, no2, no3, gh, kh, ph, cl2.")
-    return {"ok": bool(stored), "aquarium": aquarium_id, "skipped": skipped,
-            "stored": {key: {"value": v, "segment": seg} for key, (v, seg) in stored.items()}}
+    batch.sort(key=lambda item: item[0])  # najstaršie prvé, aby sa úseky skladali v poradí, v akom sa meralo
+    tolerances, gap, stored = get_tolerances(), float(sensor_setting("sensor_gap")), {}
+    with INGEST_LOCK, closing(sqlite3.connect(DB_NAME, timeout=10)) as conn:
+        for when, values in batch:
+            for key, value in values.items():
+                segment = store_reading(aquarium_id, key, value, when, tolerances[key], gap, conn)
+                stored[key] = {"value": value, "segment": segment, "count": stored.get(key, {}).get("count", 0) + 1}
+        conn.commit()
+    return {"ok": bool(stored), "aquarium": aquarium_id, "skipped": skipped, "stored": stored,
+            "readings": len(batch)}
 
 
 def latest_sensors(aquarium_id):
-    """{kľúč: (priemer posledného úseku, čas poslednej hodnoty)} pre senzory akvária."""
-    rows = db("SELECT key, total / count, end, MAX(id) FROM sensor_segments WHERE aquarium_id = ? GROUP BY key",
-              (aquarium_id,), fetch=True)  # najnovší úsek má najväčšie id (SQLite vráti stĺpce z riadku s MAX)
-    rows = [row[:3] for row in rows]
+    """{kľúč: (priemer posledného úseku, čas poslednej hodnoty)} pre senzory akvária. Posledný úsek = najneskorší
+    koniec (pri rovnakom čase novší záznam); odložené staršie merania tak neprebijú aktuálnu hodnotu."""
+    rows = db("SELECT s.key, s.total / s.count, s.end FROM sensor_segments s WHERE s.aquarium_id = ? AND s.id = "
+              "(SELECT t.id FROM sensor_segments t WHERE t.aquarium_id = s.aquarium_id AND t.key = s.key "
+              "ORDER BY t.end DESC, t.id DESC LIMIT 1)", (aquarium_id,), fetch=True)
     return {key: (avg, parse_date(end)) for key, avg, end in rows if parse_date(end)}
 
 
@@ -740,7 +802,7 @@ class ServerBridge(QObject):
 
 class IngestHandler(BaseHTTPRequestHandler):
     """POST /ingest = hodnoty z ESP32, GET /status = test, či server beží."""
-    server_version = "AquaControl/8"
+    server_version = f"AquaControl/{APP_VERSION}"
 
     def reply(self, code, body):
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -752,7 +814,8 @@ class IngestHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path.split("?")[0] == "/status":
-            self.reply(200, {"ok": True, "app": "AquaControl", "time": datetime.now().strftime(DATE_FMT)})
+            self.reply(200, {"ok": True, "app": "AquaControl", "version": APP_VERSION,
+                             "time": datetime.now().strftime(DATE_FMT)})
         else:
             self.reply(404, {"ok": False, "error": "Použi POST /ingest alebo GET /status."})
 
@@ -777,17 +840,65 @@ class IngestHandler(BaseHTTPRequestHandler):
             return self.reply(500, {"ok": False, "error": "Chyba na strane appky, pozri aquacontroll.log."})
         self.reply(200, result)
         self.server.bridge.received.emit(f"{self.client_address[0]}: " + ", ".join(
-            f"{SENSOR_PARAMS[k].name} {s['value']:g}" for k, s in result["stored"].items()))
+            f"{SENSOR_PARAMS[k].name} {s['value']:g}" + (f" (+{s['count'] - 1} odložených)" if s["count"] > 1 else "")
+            for k, s in result["stored"].items()))
 
     def log_message(self, *args):  # bez výpisov do konzoly
         pass
 
 
+class DiscoveryResponder:
+    """Odpovedá na UDP otázku „AQUACONTROL?“, ktorú ESP32 pošle do celej siete. Doska tak zistí adresu a port appky
+    a IP adresu počítača netreba zadávať. Odpoveď prezradí len port; zapisovať sa dá aj tak iba s tokenom."""
+
+    def __init__(self):
+        self.sock = self.thread = None
+        self.running = False
+
+    def start(self, http_port):
+        self.stop()
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.bind(("0.0.0.0", DISCOVERY_PORT))  # OSError, ak port používa iný program (napr. druhá appka)
+        except OSError:
+            sock.close()
+            raise
+        sock.settimeout(0.5)  # aby vlákno vedelo skončiť
+        self.sock, self.running = sock, True
+        reply = json.dumps({"app": "AquaControl", "version": APP_VERSION, "port": http_port, "path": "/ingest"}).encode()
+        self.thread = threading.Thread(target=self.loop, args=(reply,), daemon=True)
+        self.thread.start()
+
+    def loop(self, reply):
+        while self.running:
+            try:
+                data, address = self.sock.recvfrom(256)
+            except socket.timeout:
+                continue
+            except OSError:  # Windows hlási aj „spojenie zrušené“ po neúspešnom odoslaní; čakáme ďalej
+                if not self.running:
+                    break
+                continue
+            if data.strip() == DISCOVERY_ASK:
+                try:
+                    self.sock.sendto(reply, address)
+                except OSError:
+                    pass
+
+    def stop(self):
+        if self.sock:
+            self.running = False
+            self.thread.join(2)
+            self.sock.close()
+            self.sock = self.thread = None
+
+
 class SensorServer:
-    """HTTP server v samostatnom vlákne, aby nebrzdil okno."""
+    """HTTP server v samostatnom vlákne, aby nebrzdil okno, a k nemu odpoveď na hľadanie appky v sieti."""
 
     def __init__(self, bridge):
         self.bridge, self.httpd, self.thread = bridge, None, None
+        self.discovery, self.discovery_error = DiscoveryResponder(), ""
 
     @property
     def running(self):
@@ -800,8 +911,15 @@ class SensorServer:
         self.httpd.token, self.httpd.bridge = token, self.bridge
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()
+        self.discovery_error = ""
+        try:  # bez hľadania server funguje ďalej, adresu treba zadať do ESP32 ručne
+            self.discovery.start(port)
+        except OSError as exc:
+            self.discovery_error = f"UDP port {DISCOVERY_PORT} je obsadený ({exc.strerror or exc})"
+            write_log("Hľadanie appky pre ESP32 sa nespustilo: " + self.discovery_error)
 
     def stop(self):
+        self.discovery.stop()
         if self.httpd:
             self.httpd.shutdown()
             self.httpd.server_close()
@@ -1355,7 +1473,7 @@ class AquariumDialog(QDialog):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("AquaControl")
+        self.setWindowTitle(f"AquaControl {APP_VERSION}")
         self.setMinimumSize(1000, 660)
         self.camera = self.last_frame = None
         self.last_frame_time = 0.0
@@ -1543,6 +1661,11 @@ class MainWindow(QMainWindow):
         if self.server.running:
             badge = f"<span style='color:{self.theme['ok']}'>●</span> ESP32 server beží<br><small>{self.server_url()}</small>"
             status = f"<span style='color:{self.theme['ok']}'>● Beží</span> – adresa pre ESP32: <b>{self.server_url()}</b>"
+            if self.server.discovery.running:
+                status += "<br>ESP32 s firmvérom 2.0 nájde appku v sieti sám – adresu stačí nechať prázdnu."
+            elif self.server.discovery_error:
+                status += (f"<br><span style='color:{self.theme['warn']}'>Hľadanie v sieti nebeží: "
+                           f"{self.server.discovery_error} – zadaj adresu do ESP32 ručne.</span>")
         elif self.server_error:
             badge = f"<span style='color:{self.theme['bad']}'>●</span> ESP32 server: chyba"
             status = f"<span style='color:{self.theme['bad']}'>● {self.server_error}</span>"
@@ -1586,6 +1709,7 @@ class MainWindow(QMainWindow):
 
     def refresh_home(self):
         aquariums, cfg = get_aquariums(), get_stock_config()
+        aquariums.sort(key=lambda a: a.id != self.aquarium_id)  # vybrané akvárium hore, ostatné pod ním v pôvodnom poradí
         spacer = "<p style='font-size:6px'>&nbsp;</p>"
         self.home_label.setText(spacer.join(self.home_section(a, cfg) for a in aquariums))
 
@@ -2472,6 +2596,9 @@ class MainWindow(QMainWindow):
 if __name__ == "__main__":
     sys.excepthook = handle_exception
     app = QApplication(sys.argv)
+    translator = SlovakTranslator(app)  # tlačidlá v oknách Qt po slovensky (Áno / Nie, Zrušiť ...)
+    if translator.load(QLocale("sk_SK"), "qtbase", "_", QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)):
+        app.installTranslator(translator)
     window = MainWindow()
     window.show()
     sys.exit(app.exec())
